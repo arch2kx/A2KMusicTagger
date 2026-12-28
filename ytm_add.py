@@ -1,25 +1,29 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
-LIBRARY = Path.home() / "Music/Music/ArchKunMusicPlaylist"
-STAGING = Path.home() / "Music/Upgrade/new"
+from music_paths import DATA_DIR, absolute, library_help, setting
+
 MAX_COVER = 640
+# Loudness values measured on the old audio, wrong for the new one.
+GAIN_TAGS = re.compile(r"(R128_|REPLAYGAIN_)", re.I)
 
 
-def run(cmd, capture=False):
-    return subprocess.run(cmd, check=True, text=True, capture_output=capture)
+def run(cmd, capture=False, text_in=None):
+    return subprocess.run(cmd, check=True, text=True, capture_output=capture, input=text_in)
 
 
-def opustags(*args, capture=False):
+def opustags(*args, capture=False, text_in=None):
     base = ["opustags"] if shutil.which("opustags") else ["nix", "shell", "nixpkgs#opustags", "-c", "opustags"]
-    return run(base + list(args), capture)
+    return run(base + list(args), capture, text_in)
 
 
 def video_info(url):
@@ -72,22 +76,90 @@ def make_cover(cover_arg, url, tmp):
     return dst
 
 
-def replace_cover(target, cover_arg, url):
-    target = Path(target).expanduser()
+def find_target(name, library):
+    """A file given as a normal path, or relative to the library."""
+    target = absolute(name)
+    if not target.is_file() and library:
+        inside = library / Path(name).expanduser()
+        if inside.is_file():
+            return inside
     if not target.is_file():
         sys.exit(f"not a file: {target}")
+    return target
+
+
+def destination(dest, library):
+    """-d inside the library, or anywhere if absolute. Without it: staging, then the current folder."""
+    if not dest:
+        return setting("staging") or Path.cwd()
+    folder = Path(dest).expanduser()
+    if folder.is_absolute():
+        return folder
+    if not library:
+        sys.exit("-d is relative to the library, which is not set. Use an absolute path, or see --library")
+    return library / folder
+
+
+def comment_link(target):
+    found = re.search(r"^COMMENT=(https?://\S+)", opustags(str(target), capture=True).stdout, re.M | re.I)
+    return found.group(1) if found else None
+
+
+def duration(path):
+    return float(run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                      str(path)], True).stdout)
+
+
+def replace_audio(target, url):
+    """Swap the sound for the one at url. Tags and cover stay, COMMENT gets the new link."""
+    if target.suffix.lower() != ".opus":
+        sys.exit("--replace-audio only works on .opus files")
+    url = url or comment_link(target)
+    if not url:
+        sys.exit("no COMMENT link in the file, pass a link")
+    target = target.resolve()
+    info = video_info(url)
+    link = info.get("webpage_url") or url
+    if info.get("extractor_key") == "Youtube":
+        link = f"https://music.youtube.com/watch?v={info['id']}"
+    with tempfile.TemporaryDirectory() as t:
+        audio = download_audio(url, Path(t))
+        # Continuation lines of a multi-line value start with a tab.
+        fields = re.split(r"\n(?!\t)", opustags(str(target), capture=True).stdout.rstrip("\n"))
+        kept = [f for f in fields if f and not GAIN_TAGS.match(f)]
+        opustags("-i", "-S", str(audio), text_in="\n".join(kept) + "\n")
+        opustags("-i", "-s", f"COMMENT={link}", str(audio))
+        old, new = duration(target), duration(audio)
+
+        backup = DATA_DIR / "backups" / datetime.now().strftime("%Y%m%d-%H%M%S-%f") / target.relative_to(target.anchor)
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(target, backup)
+        # Copy next to the target first, so an interrupted copy cannot damage it.
+        part = target.with_name(f".{target.name}.part")
+        try:
+            shutil.copyfile(audio, part)
+            shutil.copymode(target, part)
+            os.replace(part, target)
+        finally:
+            part.unlink(missing_ok=True)
+    print(f"audio replaced: {target}\nlength: {old:.0f}s -> {new:.0f}s\nbackup: {backup}")
+    if abs(old - new) > 5:
+        print("warning: the length changed a lot, check that it is the right song")
+
+
+def replace_cover(target, cover_arg, url):
     if not cover_arg and not url:
-        found = re.search(r"^COMMENT=(https?://\S+)", opustags(str(target), capture=True).stdout, re.M)
-        if not found:
+        url = comment_link(target)
+        if not url:
             sys.exit("no COMMENT link in the file, pass a cover or a link")
-        url = found.group(1)
     with tempfile.TemporaryDirectory() as t:
         cover = make_cover(cover_arg, url, Path(t))
         opustags("-i", "--set-cover", str(cover), str(target))
     print(f"cover replaced: {target}")
 
 
-def add_track(args):
+def add_track(args, library):
+    folder = destination(args.dest, library)
     info = video_info(args.url)
     title = info.get("track") or info["title"]
     artist = info.get("artist") or ", ".join(info.get("artists") or []) or info.get("uploader", "").removesuffix(" - Topic")
@@ -104,7 +176,6 @@ def add_track(args):
         "DISCTOTAL": "1",
         "COMMENT": f"https://music.youtube.com/watch?v={info['id']}",
     }
-    folder = LIBRARY / args.dest if args.dest else STAGING
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / (re.sub(r'[\\/:*?"<>|]', "_", f"{artist} - {title}") + ".opus")
     if target.exists():
@@ -119,24 +190,39 @@ def add_track(args):
     print(f"added: {target}")
 
 
-def main():
-    p = argparse.ArgumentParser(description="Add a YouTube Music track to the library, or swap a cover.")
-    p.add_argument("url", nargs="?", help="YouTube Music link")
+def add_options(p, link_required=False):
+    p.add_argument("url", nargs=None if link_required else "?", help="YouTube Music link")
     p.add_argument("cover", nargs="?", help="optional image to embed, otherwise the cover comes from the link")
-    p.add_argument("-d", "--dest", help=f"folder under the library, default is {STAGING}")
+    p.add_argument("-d", "--dest", help="folder under the library, or any absolute path "
+                   "(default: $A2K_MUSIC_STAGING, then staging in the config file, then the current folder)")
     p.add_argument("--album", help="override the album tag")
     p.add_argument("--albumartist", default="Various Artists")
     p.add_argument("--genre")
-    p.add_argument("--replace", metavar="FILE", help="only swap the cover of an existing .opus")
+
+
+def main():
+    p = argparse.ArgumentParser(description="Add a YouTube Music track to the library, or swap a cover.")
+    add_options(p)
+    p.add_argument("--library", metavar="DIR", help=library_help())
+    swap = p.add_mutually_exclusive_group()
+    swap.add_argument("--replace", metavar="FILE", help="only swap the cover of an existing .opus")
+    swap.add_argument("--replace-audio", metavar="FILE",
+                      help="only swap the sound of an existing .opus, keeping its tags and cover")
     args = p.parse_args()
-    if args.replace:
+    library = setting("library", args.library)
+    if args.replace_audio:
+        if args.cover:
+            p.error("--replace-audio keeps the cover, use --replace to change it")
+        replace_audio(find_target(args.replace_audio, library), args.url)
+    elif args.replace:
         if args.url and Path(args.url).expanduser().is_file():
             args.url, args.cover = None, args.url
-        replace_cover(args.replace, args.cover, args.url)
+        replace_cover(find_target(args.replace, library), args.cover, args.url)
     elif args.url:
-        add_track(args)
+        add_track(args, library)
     else:
-        p.error("give a link, or --replace FILE")
+        p.error("give a link, or --replace or --replace-audio with a file")
 
 
-main()
+if __name__ == "__main__":
+    main()

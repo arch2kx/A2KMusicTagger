@@ -5,7 +5,9 @@ import hashlib
 import json
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import urllib.error
@@ -20,7 +22,8 @@ from mutagen.mp3 import MP3
 from mutagen.ogg import OggPage
 from mutagen.oggopus import OggOpus
 
-DEFAULT_DIR = Path.home() / "Music/Music/ArchKunMusicPlaylist"
+from music_paths import DATA_DIR, absolute, library_help, setting
+
 USER_AGENT = "hardbass-tagger/1.0 (https://github.com/arch2kx)"
 MB = "https://musicbrainz.org/ws/2"
 DEEZER = "https://api.deezer.com"
@@ -28,18 +31,34 @@ FIELDS = ["title", "artist", "album", "albumartist", "genre", "date", "track", "
 FRAMES = {"title": TIT2, "artist": TPE1, "album": TALB, "albumartist": TPE2,
           "genre": TCON, "date": TDRC, "track": TRCK, "isrc": TSRC}
 SUFFIXES = (".mp3", ".opus")
+BUSY = (429, 500, 502, 503, 504)
+RETRY_WAITS = (2, 4, 8)
+MAX_WAIT = 30
 
 last_mb_call = 0.0
 
 
-def fetch(url, binary=False):
+def download(url):
+    """Get a URL, trying again when the server says it is busy."""
     global last_mb_call
-    if url.startswith(MB):
-        time.sleep(max(0.0, 1.1 - (time.time() - last_mb_call)))
-        last_mb_call = time.time()
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        data = response.read()
+    for wait in (*RETRY_WAITS, None):
+        if url.startswith(MB):
+            time.sleep(max(0.0, 1.1 - (time.time() - last_mb_call)))
+            last_mb_call = time.time()
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return response.read()
+        except urllib.error.HTTPError as error:
+            if error.code not in BUSY or wait is None:
+                raise
+            asked = error.headers.get("Retry-After") or ""
+            error.close()
+            time.sleep(min(MAX_WAIT, max(wait, int(asked) if asked.isdecimal() else 0)))
+
+
+def fetch(url, binary=False):
+    data = download(url)
     if binary:
         return data
     result = json.loads(data)
@@ -63,7 +82,28 @@ def parse_filename(path):
     artists, sep, title = path.stem.partition(" - ")
     if not sep:
         return [], path.stem
-    return [a.strip() for a in re.split(r",|&", artists) if a.strip()], title.strip()
+    return split_artists(artists), title.strip()
+
+
+def split_artists(text):
+    parts = re.split(r"[,&;\0]|\s[(\[]?(?:feat|ft)\b\.?", text, flags=re.I)
+    parts = [p if "(" in p or "[" in p else p.rstrip(" )]") for p in parts]
+    names = [p.strip() for p in parts if p.strip()]
+    # The whole text too, for names like "Earth, Wind & Fire".
+    return names + [text.strip()] if len(names) > 1 else names
+
+
+def search_terms(path, existing):
+    """What to look up, best guess first: the file's own tags, then its name."""
+    terms = []
+    if existing.get("title") and existing.get("artist"):
+        terms.append((split_artists(existing["artist"]), existing["title"]))
+    terms.append(parse_filename(path))
+    unique = {}
+    for artists, title in terms:
+        if artists and normalize(title):
+            unique.setdefault((normalize(artists[0]), normalize(title)), (artists, title))
+    return list(unique.values())
 
 
 def matches(title, artists, found_title, found_artists, length, found_length):
@@ -151,10 +191,20 @@ def from_deezer(title, artists, length):
     return None
 
 
-def lookup(path, length):
-    artists, title = parse_filename(path)
-    if not artists:
-        return {}, ["filename is not 'Artist - Title'"]
+def lookup(path, existing, length):
+    terms = search_terms(path, existing)
+    if not terms:
+        return {}, ["no title and artist tags, and filename is not 'Artist - Title'"]
+    errors = []
+    for artists, title in terms:
+        meta, failed = lookup_terms(title, artists, length)
+        errors += [e for e in failed if e not in errors]
+        if meta:
+            return meta, errors
+    return {}, errors
+
+
+def lookup_terms(title, artists, length):
     results, errors = [], []
     for provider in (from_musicbrainz, from_deezer):
         try:
@@ -178,6 +228,21 @@ def lookup(path, length):
     return meta, errors
 
 
+def to_jpeg(data):
+    """Convert WebP and other images, whatever their filename says."""
+    if not shutil.which("ffmpeg"):
+        raise ValueError("not a JPEG or PNG image, and ffmpeg is not installed to convert it")
+    with tempfile.TemporaryDirectory() as folder:
+        source, target = Path(folder) / "source", Path(folder) / "cover.jpg"
+        source.write_bytes(data)
+        done = subprocess.run(["ffmpeg", "-v", "error", "-protocol_whitelist", "file", "-i", str(source),
+                               "-frames:v", "1", "-q:v", "2", str(target)],
+                              stdin=subprocess.DEVNULL, capture_output=True)
+        if done.returncode or not target.is_file():
+            raise ValueError("not an image that can be read")
+        return target.read_bytes()
+
+
 def load_artwork(location, base):
     if location.startswith(("http://", "https://")):
         data = fetch(location, binary=True)
@@ -187,7 +252,7 @@ def load_artwork(location, base):
         return data, "image/jpeg"
     if data.startswith(b"\x89PNG"):
         return data, "image/png"
-    raise ValueError("artwork is not JPEG or PNG")
+    return to_jpeg(data), "image/jpeg"
 
 
 def mp3_audio(path):
@@ -244,7 +309,9 @@ def save_mp3(path, meta, art):
     except ID3NoHeaderError:
         tags = ID3()
     for field, frame in FRAMES.items():
-        if meta.get(field):
+        if meta.get(field) == "":
+            tags.delall(frame.__name__)
+        elif meta.get(field):
             tags.setall(frame.__name__, [frame(encoding=3, text=str(meta[field]))])
     if art:
         tags.setall("APIC", [APIC(encoding=3, mime=art[1], type=3, desc="Cover", data=art[0])])
@@ -254,6 +321,10 @@ def save_mp3(path, meta, art):
 def save_opus(path, meta, art):
     audio = OggOpus(path)
     for field in FIELDS:
+        if meta.get(field) == "":
+            for key in ("tracknumber", "tracktotal") if field == "track" else (field,):
+                audio.pop(key, None)
+            continue
         if not meta.get(field):
             continue
         if field == "track":
@@ -271,6 +342,7 @@ def save_opus(path, meta, art):
 
 
 def write_tags(path, meta, art, backup):
+    """Set these fields, keeping the others. An empty string removes a field."""
     backup.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(path, backup)
     before = audio_hash(path)
@@ -283,19 +355,51 @@ def write_tags(path, meta, art, backup):
         raise
 
 
+def override_files(path, root, library):
+    """overrides.json next to the song, then in each folder above it, up to the library or root."""
+    top = library if library and path.is_relative_to(library) else root
+    folders = [f for f in path.parents if f.is_relative_to(top)]
+    return [folder / "overrides.json" for folder in folders]
+
+
 def find_override(path, root, files):
     """A song's manual values, and the folder its artwork path is relative to."""
     for file in files:
         if file.is_file():
-            entries = json.loads(file.read_text())
-            for key in (str(path.relative_to(root)), path.name):
+            entries = json.loads(file.read_text(encoding="utf-8"))
+            keys = [str(path.relative_to(base)) for base in (file.parent, root) if path.is_relative_to(base)]
+            for key in keys + [path.name]:
                 if key in entries:
                     return entries[key], file.parent
     return {}, root
 
 
-def process(path, root, args, backup_dir, entry):
-    files = [args.overrides] if args.overrides else [path.parent / "overrides.json", root / "overrides.json"]
+def collect(paths):
+    """Every song in the given files and folders, once each, with the folder it was found from."""
+    songs, seen = [], set()
+    for path in paths:
+        if path.is_dir():
+            found, root = sorted(p for p in path.rglob("*") if p.suffix.lower() in SUFFIXES and p.is_file()), path
+        elif path.suffix.lower() in SUFFIXES:
+            found, root = [path], path.parent
+        else:
+            print(f"Skipping, not MP3 or Opus: {path}", file=sys.stderr)
+            continue
+        for song in found:
+            real = song.resolve()
+            if real not in seen:
+                seen.add(real)
+                songs.append((song, root))
+    return songs
+
+
+def display_name(path, root, library):
+    base = library if library and path.is_relative_to(library) else root
+    return str(path.relative_to(base))
+
+
+def process(path, root, library, args, backup_dir, entry):
+    files = [args.overrides] if args.overrides else override_files(path, root, library)
     manual, base = find_override(path, root, files)
     skip_lookup = manual.get("skip_lookup")
     manual = {k: v for k, v in manual.items() if k != "skip_lookup" and v}
@@ -308,7 +412,7 @@ def process(path, root, args, backup_dir, entry):
     gaps = [f for f in FIELDS + ["artwork"] if f != "isrc" and wanted(f) and f not in manual]
     meta = {}
     if gaps and not skip_lookup:
-        meta, entry["errors"] = lookup(path, length)
+        meta, entry["errors"] = lookup(path, existing, length)
     meta.update(manual)
     new = {f: meta[f] for f in FIELDS if meta.get(f) and wanted(f) and str(meta[f]) != existing.get(f)}
     art = None
@@ -326,39 +430,132 @@ def process(path, root, args, backup_dir, entry):
         entry["missing"].append("artwork")
     if new or art:
         if args.apply:
-            write_tags(path, new, art, backup_dir / path.relative_to(root))
+            write_tags(path, new, art, backup_dir / path.relative_to(path.anchor))
         entry["status"] = "tagged" if args.apply else "would tag"
     elif not gaps or meta:
         entry["status"] = "nothing to add"
 
 
+def edit_song(path, name, backup_root):
+    """Menu for changing one song by hand. Nothing is written until Save."""
+    import questionary
+    from questionary import Choice, Separator
+
+    existing, _ = read_tags(path)
+    changes, art, art_name, choice = {}, None, "", None
+    while True:
+        choices = []
+        for field in FIELDS:
+            value = changes.get(field, existing.get(field, ""))
+            choices.append(Choice(f"{'*' if field in changes else ' '} {field:<12} {value or '-'}", field))
+        cover = art_name or ("yes" if existing.get("artwork") else "-")
+        choices += [Choice(f"{'*' if art else ' '} {'cover':<12} {cover}", "artwork"), Separator(),
+                    Choice("Save", "save"), Choice("Cancel", "cancel")]
+        choice = questionary.select(name, choices=choices, default=choice,
+                                    instruction="(enter to change, * = changed)").ask()
+        if choice in (None, "cancel"):
+            print("Nothing changed.")
+            return
+        if choice == "save":
+            if not changes and not art:
+                print("Nothing changed.")
+                return
+            backup = backup_root / datetime.now().strftime("%Y%m%d-%H%M%S-%f") / path.relative_to(path.anchor)
+            try:
+                write_tags(path, changes, art, backup)
+            except Exception as error:
+                print(f"Not saved: {error}")
+                continue
+            print(f"Saved. Backup: {backup}")
+            return
+        if choice == "artwork":
+            location = questionary.path("Cover image, file or link (empty to keep):").ask()
+            location = (location or "").strip().strip("'\"")
+            if location:
+                try:
+                    art, art_name = load_artwork(location, Path.cwd()), location
+                except (OSError, ValueError) as error:
+                    print(f"Cannot use that cover: {error}")
+            continue
+        old = existing.get(choice, "")
+        value = questionary.text(f"{choice} (empty to remove):", default=changes.get(choice, old)).ask()
+        if value is None:
+            continue
+        if value.strip() == old:
+            changes.pop(choice, None)
+        else:
+            changes[choice] = value.strip()
+
+
+def edit(songs, library, backup_root):
+    try:
+        import questionary
+    except ImportError:
+        sys.exit("--edit needs the questionary Python package")
+    if not sys.stdin.isatty():
+        sys.exit("--edit needs a terminal")
+    names = {path: display_name(path, root, library) for path, root in songs}
+    if len(names) == 1:
+        for path, name in names.items():
+            edit_song(path, name, backup_root)
+        return
+    choices = [questionary.Choice(name, path) for path, name in names.items()]
+    path = None
+    while True:
+        path = questionary.select("Song to edit", choices=choices, default=path, use_search_filter=True,
+                                  use_jk_keys=False, instruction="(type to search, ctrl-c to quit)").ask()
+        if path is None:
+            return
+        try:
+            edit_song(path, names[path], backup_root)
+        except Exception as error:
+            print(f"Cannot edit {names[path]}: {error}")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Fill in missing tags on MP3 and Opus files from MusicBrainz and Deezer")
-    parser.add_argument("directory", nargs="?", type=Path, default=DEFAULT_DIR,
-                        help="searched with its subfolders (default: %(default)s)")
+    parser.add_argument("paths", nargs="*", type=absolute, metavar="PATH",
+                        help="files, or folders searched with their subfolders (default: the library)")
+    parser.add_argument("--library", metavar="DIR", help=library_help())
+    parser.add_argument("--edit", action="store_true",
+                        help="change tags and covers by hand in a menu, without looking anything up")
     parser.add_argument("--apply", action="store_true", help="write tags (default is a dry run)")
     parser.add_argument("--overwrite", action="store_true", help="also replace tags that are already set")
-    parser.add_argument("--overrides", type=Path,
-                        help="default: overrides.json next to the song, then in <directory>")
-    parser.add_argument("--backup-dir", type=Path, default=Path.home() / ".local/share/tag-music/backups")
-    parser.add_argument("--report", type=Path, default=Path("tag-report.json"))
-    args = parser.parse_args()
+    parser.add_argument("--overrides", type=absolute,
+                        help="default: overrides.json next to the song, then in the folders above it")
+    parser.add_argument("--backup-dir", type=absolute, default=DATA_DIR / "backups",
+                        help="default: %(default)s")
+    parser.add_argument("--report", type=absolute, default=DATA_DIR / "tag-report.json",
+                        help="default: %(default)s")
+    run(parser.parse_args())
 
-    root = args.directory
-    if not root.is_dir():
-        sys.exit(f"Not a directory: {root}")
+
+def run(args):
+    library = setting("library", args.library)
+    paths = args.paths or ([library] if library else [])
+    if not paths:
+        sys.exit("Give files or folders, or set the library (see --library)")
+    missing = [str(p) for p in paths if not p.exists()]
+    if missing:
+        sys.exit(f"Not found: {', '.join(missing)}")
+    if args.edit:
+        songs = collect(paths)
+        if not songs:
+            sys.exit("No MP3 or Opus files found")
+        edit(songs, library, args.backup_dir)
+        return
     if args.overrides and not args.overrides.is_file():
         sys.exit(f"Overrides file not found: {args.overrides}")
     backup_dir = args.backup_dir / datetime.now().strftime("%Y%m%d-%H%M%S")
     report = []
 
-    for path in sorted(p for p in root.rglob("*") if p.suffix.lower() in SUFFIXES and p.is_file()):
-        name = str(path.relative_to(root))
-        entry = {"file": name, "status": "unmatched", "errors": []}
+    for path, root in collect(paths):
+        name = display_name(path, root, library)
+        entry = {"file": name, "path": str(path), "status": "unmatched", "errors": []}
         report.append(entry)
         try:
-            process(path, root, args, backup_dir, entry)
+            process(path, root, library, args, backup_dir, entry)
         except Exception as error:
             entry["status"] = "failed"
             entry["errors"].append(str(error))
@@ -378,7 +575,8 @@ def main():
         for error in entry["errors"]:
             print(f"  error:   {error}")
 
-    args.report.write_text(json.dumps(report, indent=2, ensure_ascii=False))
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    args.report.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     counts = {}
     for entry in report:
         counts[entry["status"]] = counts.get(entry["status"], 0) + 1
