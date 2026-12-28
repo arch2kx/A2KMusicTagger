@@ -24,7 +24,7 @@ from mutagen.oggopus import OggOpus
 
 from music_paths import DATA_DIR, absolute, library_help, setting
 
-USER_AGENT = "hardbass-tagger/1.0 (https://github.com/arch2kx)"
+USER_AGENT = "A2KMusicTagger/1.0 (https://github.com/arch2kx/A2KMusicTagger)"
 MB = "https://musicbrainz.org/ws/2"
 DEEZER = "https://api.deezer.com"
 FIELDS = ["title", "artist", "album", "albumartist", "genre", "date", "track", "isrc"]

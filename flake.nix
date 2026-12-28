@@ -35,6 +35,7 @@
               --suffix PATH : ${pkgs.lib.makeBinPath [ pkgs.yt-dlp pkgs.ffmpeg-headless pkgs.opustags ]}
           '';
           meta.mainProgram = "a2kmt";
+          meta.license = pkgs.lib.licenses.gpl3Only;
         };
       });
 

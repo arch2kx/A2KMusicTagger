@@ -1,56 +1,57 @@
-# tagger
+# A2KMusicTagger
 
-Small scripts for keeping my music library tidy.
+Add songs to your music library, and fix their tags, covers and audio, with one command.
 
 ```
-a2kmt add "<link>" -d Vocaloid     # download a song into the library
+a2kmt add "<link>" -d Game_Music   # download a song into the library
 a2kmt edit                         # search the library, change tags or cover by hand
+a2kmt edit song.opus               # change one song by hand
 a2kmt fill folder/                 # preview filling in missing tags, --apply to write
 a2kmt audio song.opus "<link>"     # replace the sound, keep the tags and cover
 a2kmt cover song.opus image.png    # replace the cover
 ```
 
-`a2kmt` alone shows all of this, and `a2kmt add -h` explains one command. Files can be normal paths or relative to the library.
+`a2kmt` alone shows these examples, and `a2kmt add -h` explains one command.
+
+`edit` and `fill` work on Opus and MP3 files. `add`, `audio` and `cover` work with Opus only.
 
 ## Installing
 
-With Nix, which brings everything the scripts need:
+With Nix, which brings everything it needs:
 
 ```
-nix profile install .                   # adds the a2kmt command
-nix profile upgrade A2KMusicTagger      # after changing the scripts
-nix run . -- edit song.opus             # without installing
-nix develop                             # a shell for running the scripts directly
+nix run github:arch2kx/A2KMusicTagger                # try it
+nix profile install github:arch2kx/A2KMusicTagger    # install it
+nix profile upgrade A2KMusicTagger                   # update it
 ```
 
-Without Nix, run `python a2kmt.py`. The packages and programs it needs are listed below.
+Without Nix, clone the repo and run `python a2kmt.py`. You need Python 3.11 or newer, and:
 
-## Where the library is
+- `mutagen` and `questionary`, Python packages used by `edit` and `fill`
+- `yt-dlp` and `opustags`, used by `add`, `audio` and `cover`
+- `ffmpeg`
 
-Put the folders in `~/.config/a2kmusictagger/config.toml`:
+## Setting the library folder
 
-```
-library = "~/Music/Music/ArchKunMusicPlaylist"
-staging = "~/Music/Upgrade/new"
-```
-
-`A2K_MUSIC_LIBRARY` and `A2K_MUSIC_STAGING` override the file, and `--library` overrides both. Everything works without a library set, as long as you give full locations. Keep `music_paths.py` next to the scripts, since both use it.
-
-The sections below describe the two scripts behind `a2kmt`. They still work on their own, as `ytm-add` and `tag-music`.
-
-## ytm_add.py (a2kmt add, audio, cover)
-
-Downloads a YouTube Music track as Opus, tags it, embeds a cover, and puts it in the library. It can also swap the cover on a file that is already there.
-
-Needs `yt-dlp` and `ffmpeg`. `opustags` is used too, and if it isn't installed the script runs it through `nix shell nixpkgs#opustags`.
-
-### Add a track
+Put your folders in `~/.config/a2kmusictagger/config.toml`:
 
 ```
-python ytm_add.py <link> -d Game_Music/Ongeki --album "Game Music: Ongeki" --genre "Game Music"
+library = "~/Music/Library"
+staging = "~/Music/New"
 ```
 
-The file is named `Artist - Title.opus`. Title, artist and date come from the link. Everything else is set by the options, or left blank:
+`staging` is where `add` puts songs when you don't give a folder. `A2K_MUSIC_LIBRARY` and `A2K_MUSIC_STAGING` override the file, and `--library` overrides both.
+
+With a library set, files can be given relative to it from anywhere. Without one, everything still works with normal paths.
+
+## Adding a song
+
+```
+a2kmt add "<link>" -d Game_Music --album "My Album" --genre "Game Music"
+a2kmt add "<link>" cover.png -d Game_Music
+```
+
+The file is named `Artist - Title.opus`. Title, artist and date come from the link. The rest is set by the options:
 
 | Option | What it does |
 | --- | --- |
@@ -59,72 +60,60 @@ The file is named `Artist - Title.opus`. Title, artist and date come from the li
 | `--albumartist` | Defaults to `Various Artists`. |
 | `--genre` | Genre tag. Left out if not given. |
 
-The link is stored in the `COMMENT` tag. Track numbers and ReplayGain are not set. If the file already exists the script stops instead of overwriting it.
-
-### Use your own cover
-
-Put an image after the link:
-
-```
-python ytm_add.py <link> ~/Pictures/cover.png -d Game_Music/Ongeki
-```
+The link is stored in the `COMMENT` tag. If the file already exists nothing is downloaded.
 
 Without an image, the thumbnail from the link is used. Either way the cover is padded to a square using the color near the top left corner, and scaled down to 640px if it is bigger.
 
-### Replace a cover
+## Editing by hand
 
-```
-python ytm_add.py --replace "Game_Music/Ongeki/Artifact - Daredevil Glaive.opus"
-python ytm_add.py --replace "path/to/file.opus" cover.png
-```
+`a2kmt edit` opens a menu of the song's tags and cover. Nothing is looked up, and nothing is written until you choose Save. Empty a field to remove it.
 
-The file can be a normal path or relative to the library. The first form reads the link from the file's `COMMENT` tag and fetches the thumbnail again. The second embeds the image you give it. Only the cover changes, the other tags are left alone.
+Covers can be a file or a link. JPEG and PNG are used as they are, and other formats such as WebP are converted to JPEG.
 
-### Replace the audio
+## Filling in missing tags
 
-```
-python ytm_add.py --replace-audio "path/to/file.opus" <link>
-```
-
-Swaps the sound for the one at the link. The filename, tags and cover stay, except that `COMMENT` gets the new link and ReplayGain tags are removed, since they describe the old audio. The old file is backed up to `~/.local/share/tag-music/backups`. Without a link, the one in `COMMENT` is downloaded again.
-
-After adding or replacing, sync the library to the server and refresh the item's metadata in Jellyfin, with "Replace existing images" ticked if the old cover is cached.
-
-## tag_music.py (a2kmt edit, fill)
-
-Fills in missing tags and covers on Opus and MP3 files, looking them up on MusicBrainz and Deezer. It needs the `mutagen` Python package, and `questionary` for `--edit`.
-
-```
-python tag_music.py                           # the whole library
-python tag_music.py song.mp3 ~/Downloads/new  # any mix of files and folders
-python tag_music.py --apply song.mp3          # write the changes
-```
-
-Folders include their subfolders. Without `--apply` it only shows what it would change. Tags that are already set are kept unless you pass `--overwrite`.
+`a2kmt fill` looks songs up on MusicBrainz and Deezer. Without `--apply` it only shows what it would change. Tags that are already set are kept unless you pass `--overwrite`.
 
 Songs are looked up by their title and artist tags. If those are missing or find nothing, a filename like `Artist - Title` is used.
 
-If a service is busy, the request is tried again up to three times, waiting longer each time.
+To set values yourself, put an `overrides.json` next to the song or in a folder above it, up to the library:
 
-### Edit by hand
+```json
+{
+  "Artist - Title.opus": {
+    "album": "My Album",
+    "track": "3/12",
+    "artwork": "cover.png",
+    "skip_lookup": true
+  }
+}
+```
+
+Keys are the filename, or the path relative to the `overrides.json`. `skip_lookup` uses only your values.
+
+## Replacing audio and covers
+
+`a2kmt audio` keeps the filename, tags and cover. `COMMENT` gets the new link, and ReplayGain tags are removed, since they describe the old audio.
+
+`a2kmt cover` takes an image, or a link to get the thumbnail from.
+
+Without a link or image, both use the link in the song's `COMMENT` tag.
+
+## Backups
+
+`edit`, `audio` and `fill --apply` copy the old file to `~/.local/share/tag-music/backups` first. `cover` does not.
+
+## Development
 
 ```
-python tag_music.py --edit song.opus   # one song
-python tag_music.py --edit             # search the library for a song
-```
-
-This opens a menu of the song's tags and cover. Nothing is looked up, and nothing is written until you choose Save. Empty a field to remove it. The old file is backed up first.
-
-Covers can be a file or a link. JPEG and PNG are used as they are, and other formats such as WebP are converted to JPEG with `ffmpeg`.
-
-### Overrides
-
-An `overrides.json` sets values by hand. It is looked for next to the song, then in each folder above it, up to the library or the folder you gave. Keys are the filename, or the path relative to the `overrides.json`.
-
-The report and backups go in `~/.local/share/tag-music`. Change that with `--report` and `--backup-dir`. Backups keep the full path of the original file.
-
-## Tests
-
-```
+nix develop
 python -m unittest
 ```
+
+`tag_music.py` and `ytm_add.py` do the work behind `a2kmt`. They can also be run on their own, as `tag-music` and `ytm-add`.
+
+## License
+
+[GPLv3](LICENSE)
+
+Only download music you have the right to.
