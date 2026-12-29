@@ -21,9 +21,15 @@ def run(cmd, capture=False, text_in=None):
     return subprocess.run(cmd, check=True, text=True, capture_output=capture, input=text_in)
 
 
+def need(*tools):
+    """Stop before any work is done if a program is missing."""
+    missing = [tool for tool in tools if not shutil.which(tool)]
+    if missing:
+        sys.exit(f"not installed: {', '.join(missing)}. Install with your package manager, see Installing in the README")
+
+
 def opustags(*args, capture=False, text_in=None):
-    base = ["opustags"] if shutil.which("opustags") else ["nix", "shell", "nixpkgs#opustags", "-c", "opustags"]
-    return run(base + list(args), capture, text_in)
+    return run(["opustags", *args], capture, text_in)
 
 
 def video_info(url):
@@ -114,6 +120,7 @@ def replace_audio(target, url):
     """Swap the sound for the one at url. Tags and cover stay, COMMENT gets the new link."""
     if target.suffix.lower() != ".opus":
         sys.exit("--replace-audio only works on .opus files")
+    need("yt-dlp", "ffmpeg", "ffprobe", "opustags")
     url = url or comment_link(target)
     if not url:
         sys.exit("no COMMENT link in the file, pass a link")
@@ -148,6 +155,7 @@ def replace_audio(target, url):
 
 
 def replace_cover(target, cover_arg, url):
+    need("ffmpeg", "ffprobe", "opustags", *([] if cover_arg else ["yt-dlp"]))
     if not cover_arg and not url:
         url = comment_link(target)
         if not url:
@@ -159,6 +167,7 @@ def replace_cover(target, cover_arg, url):
 
 
 def add_track(args, library):
+    need("yt-dlp", "ffmpeg", "ffprobe", "opustags")
     folder = destination(args.dest, library)
     info = video_info(args.url)
     title = info.get("track") or info["title"]

@@ -293,6 +293,22 @@ class Adding(Base):
         with self.assertRaises(SystemExit):
             ytm_add.find_target("Game/b.opus", self.dir / "lib")
 
+    def test_missing_programs_are_named(self):
+        song = self.dir / "a.opus"
+        song.touch()
+        with mock.patch.object(ytm_add.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(SystemExit, "yt-dlp, ffmpeg, ffprobe, opustags"):
+                a2kmt.main(["add", "https://x.example/"])
+            with self.assertRaisesRegex(SystemExit, "yt-dlp, ffmpeg, ffprobe, opustags"):
+                a2kmt.main(["audio", str(song), "https://x.example/"])
+            with self.assertRaisesRegex(SystemExit, "installed: ffmpeg, ffprobe, opustags\\."):
+                a2kmt.main(["cover", str(song), "image.png"])
+
+    def test_missing_python_package_is_named(self):
+        with mock.patch.dict(sys.modules, {"tag_music": None}), \
+                self.assertRaisesRegex(SystemExit, "not installed: tag_music"):
+            a2kmt.main(["fill", str(self.dir)])
+
     @unittest.skipUnless(shutil.which("opustags"), "needs opustags")
     def test_replace_audio_keeps_tags(self):
         song = self.song("lib/a.opus", title="日本語", artist="Band", REPLAYGAIN_TRACK_GAIN="-3 dB")
@@ -305,6 +321,7 @@ class Adding(Base):
         out = io.StringIO()
         with mock.patch.object(ytm_add, "video_info", return_value=info), \
                 mock.patch.object(ytm_add, "download_audio", return_value=fresh), \
+                mock.patch.object(ytm_add, "need"), \
                 mock.patch.object(ytm_add, "DATA_DIR", self.dir / "data"), contextlib.redirect_stdout(out):
             ytm_add.replace_audio(song, "https://x.example/")
         tags = {k: v for k, v in tag_music.OggOpus(song).items() if k != "encoder"}

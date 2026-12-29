@@ -17,7 +17,9 @@ a2kmt cover song.opus image.png    # replace the cover
 
 ## Installing
 
-With Nix, which brings everything it needs:
+### With Nix
+
+This brings everything it needs:
 
 ```
 nix run github:arch2kx/A2KMusicTagger                # try it
@@ -25,7 +27,42 @@ nix profile install github:arch2kx/A2KMusicTagger    # install it
 nix profile upgrade A2KMusicTagger                   # update it
 ```
 
-Without Nix, clone the repo and run `python a2kmt.py`. You need Python 3.11 or newer, and:
+### From source, on any other distro
+
+First install what it uses. You need Python 3.11 or newer.
+
+Arch, with an AUR helper such as `paru`:
+
+```
+paru -S --needed git python-mutagen python-questionary yt-dlp ffmpeg opustags deno
+```
+
+Debian 13, Ubuntu 24.04, or newer:
+
+```
+sudo apt install git python3-mutagen python3-questionary yt-dlp ffmpeg opustags
+```
+
+Fedora:
+
+```
+sudo dnf install git python3-mutagen python3-questionary yt-dlp ffmpeg-free opustags
+```
+
+Then clone it and link the command into your `PATH`:
+
+```
+git clone https://github.com/arch2kx/A2KMusicTagger
+cd A2KMusicTagger
+mkdir -p ~/.local/bin
+ln -s "$PWD/a2kmt.py" ~/.local/bin/a2kmt
+```
+
+Keep the folder, since the command runs from it. `git pull` inside it updates. If `a2kmt` is not found, add `~/.local/bin` to your `PATH`.
+
+If YouTube downloads fail, your distro's `yt-dlp` is probably too old, so [install a newer one](https://github.com/yt-dlp/yt-dlp/wiki/Installation). It also needs [Deno](https://deno.com) for YouTube.
+
+On other distros, the packages to look for are:
 
 - `mutagen` and `questionary`, Python packages used by `edit` and `fill`
 - `yt-dlp` and `opustags`, used by `add`, `audio` and `cover`

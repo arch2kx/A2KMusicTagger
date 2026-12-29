@@ -115,6 +115,8 @@ def main(argv=None):
         if error.stderr:
             print(error.stderr.strip(), file=sys.stderr)
         sys.exit(f"{error.cmd[0]} failed")
+    except ModuleNotFoundError as error:
+        sys.exit(f"Python package not installed: {error.name}. See Installing in the README")
     except KeyboardInterrupt:
         sys.exit("\nStopped.")
 
