@@ -99,7 +99,7 @@ The file is named `Artist - Title.opus`. Title, artist and date come from the li
 
 The link is stored in the `COMMENT` tag. If the file already exists nothing is downloaded.
 
-Without an image, the thumbnail from the link is used. Either way the cover is padded to a square using the color near the top left corner, and scaled down to 640px if it is bigger.
+Without an image, the square album art from the link is used, or the video thumbnail if there is none. Either way the cover is padded to a square using the color near the top left corner, and scaled down to 640px if it is bigger.
 
 ## Editing by hand
 

@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -43,7 +44,14 @@ def download_audio(url, tmp):
     return tmp / "audio.opus"
 
 
-def download_thumbnail(url, tmp):
+def download_thumbnail(url, tmp, info):
+    """The square album art if there is any. Video frames of it have bars on the sides."""
+    square = [t for t in info.get("thumbnails") or [] if t.get("width") and t["width"] == t.get("height")]
+    if square:
+        art = tmp / "thumb"
+        with urllib.request.urlopen(max(square, key=lambda t: t["width"])["url"], timeout=30) as reply:
+            art.write_bytes(reply.read())
+        return art
     run(["yt-dlp", "--no-playlist", "--skip-download", "--write-thumbnail",
          "--convert-thumbnails", "jpg", "-o", str(tmp / "thumb"), url])
     return tmp / "thumb.jpg"
@@ -70,13 +78,13 @@ def square_cover(src, dst):
     run(cmd + ["-frames:v", "1", "-q:v", "2", str(dst)])
 
 
-def make_cover(cover_arg, url, tmp):
+def make_cover(cover_arg, url, tmp, info=None):
     if cover_arg:
         src = Path(cover_arg).expanduser()
         if not src.is_file():
             sys.exit(f"cover not found: {src}")
     else:
-        src = download_thumbnail(url, tmp)
+        src = download_thumbnail(url, tmp, info or video_info(url))
     dst = tmp / "cover.jpg"
     square_cover(src, dst)
     return dst
@@ -191,7 +199,7 @@ def add_track(args, library):
         sys.exit(f"already exists: {target}")
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        cover = make_cover(args.cover, args.url, tmp)
+        cover = make_cover(args.cover, args.url, tmp, info)
         audio = download_audio(args.url, tmp)
         sets = [x for k, v in tags.items() if v for x in ("-s", f"{k}={v}")]
         opustags("-i", "-D", *sets, "--set-cover", str(cover), str(audio))

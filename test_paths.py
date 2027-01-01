@@ -293,6 +293,27 @@ class Adding(Base):
         with self.assertRaises(SystemExit):
             ytm_add.find_target("Game/b.opus", self.dir / "lib")
 
+    def test_square_art_is_preferred_over_the_video_frame(self):
+        art = self.dir / "art.png"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:s=32x32", "-frames:v", "1",
+                        str(art)], check=True)
+        info = {"thumbnails": [{"url": "https://x.example/small", "width": 16, "height": 16},
+                               {"url": art.as_uri(), "width": 32, "height": 32},
+                               {"url": "https://x.example/unknown"},
+                               {"url": "https://x.example/frame", "width": 1280, "height": 720}]}
+        with mock.patch.object(ytm_add, "run", side_effect=AssertionError("yt-dlp used")):
+            thumb = ytm_add.download_thumbnail("https://x.example/", self.dir, info)
+        self.assertEqual(thumb.read_bytes(), art.read_bytes())
+
+    def test_video_frame_is_used_without_square_art(self):
+        info = {"thumbnails": [{"url": "https://x.example/unknown"},
+                               {"url": "https://x.example/frame", "width": 1280, "height": 720}]}
+        for found in (info, {}):
+            with mock.patch.object(ytm_add, "run") as run:
+                thumb = ytm_add.download_thumbnail("https://x.example/", self.dir, found)
+            self.assertIn("--write-thumbnail", run.call_args.args[0])
+            self.assertEqual(thumb, self.dir / "thumb.jpg")
+
     def test_missing_programs_are_named(self):
         song = self.dir / "a.opus"
         song.touch()
